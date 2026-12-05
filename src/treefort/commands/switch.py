@@ -1,5 +1,4 @@
 import sys
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Annotated
 
@@ -7,20 +6,11 @@ from treefort import ui
 from treefort.command import Arg, Command, Completion, command
 from treefort.config import RepositoryConfig
 from treefort.errors import WorktreeNotFoundError
-from treefort.git import LOCAL_BRANCH_REF_PREFIX
+from treefort.git import LOCAL_BRANCH_REF_PREFIX, ManagedWorktree, managed_worktrees
 
 PREVIOUS_TARGET = "-"
 DEFAULT_BRANCH_TARGET = "^"
 CURRENT_TARGETS = ("@", ".")
-
-
-@dataclass(frozen=True)
-class ListedWorktree:
-    """A managed worktree normalized from a ``git worktree list`` entry."""
-
-    name: str
-    path: Path
-    branch: str | None
 
 
 @command("switch", aliases=("sw",))
@@ -44,39 +34,14 @@ class SwitchCommand(Command):
         config = self._context.get_config()
         raw_worktrees = self._runtime.git.list_worktrees()
 
-        listed = self._list_managed_worktrees(raw_worktrees, project_dir)
+        listed = managed_worktrees(raw_worktrees, project_dir)
         current = self._find_current_worktree(listed)
         target_path, target_name = self._resolve_target(
             target, current, listed, raw_worktrees, config, project_dir
         )
-        self._emit_switch_result(target_path, target_name, current, config)
+        self._emit_switch_result(target_path, target_name, current)
 
-    def _list_managed_worktrees(
-        self, raw_worktrees: list[dict], project_dir: Path
-    ) -> list[ListedWorktree]:
-        """Normalize the non-bare worktrees that live inside the project directory."""
-        listed = []
-        for entry in raw_worktrees:
-            if entry.get("is_bare"):
-                continue
-            raw_path = entry.get("path")
-            if not raw_path:
-                continue
-            path = Path(raw_path).resolve()
-            if path == project_dir or path == project_dir / ".bare":
-                continue
-            if not path.is_dir() or not path.is_relative_to(project_dir):
-                continue
-            listed.append(
-                ListedWorktree(
-                    name=path.relative_to(project_dir).as_posix(),
-                    path=path,
-                    branch=entry.get("branch"),
-                )
-            )
-        return listed
-
-    def _find_current_worktree(self, listed: list[ListedWorktree]) -> ListedWorktree | None:
+    def _find_current_worktree(self, listed: list[ManagedWorktree]) -> ManagedWorktree | None:
         """Return the listed worktree that contains the current directory.
 
         ``Context.current_worktree_name`` is the single definition of the current worktree, so
@@ -91,8 +56,8 @@ class SwitchCommand(Command):
     def _resolve_target(
         self,
         target: str,
-        current: ListedWorktree | None,
-        listed: list[ListedWorktree],
+        current: ManagedWorktree | None,
+        listed: list[ManagedWorktree],
         raw_worktrees: list[dict],
         config: RepositoryConfig,
         project_dir: Path,
@@ -109,7 +74,7 @@ class SwitchCommand(Command):
         return self._resolve_named_target(target, listed)
 
     def _resolve_previous_target(
-        self, config: RepositoryConfig, listed: list[ListedWorktree]
+        self, config: RepositoryConfig, listed: list[ManagedWorktree]
     ) -> tuple[Path, str | None]:
         """Resolve ``-`` to the worktree recorded as most recently switched away from."""
         last = config.last_worktree
@@ -123,7 +88,7 @@ class SwitchCommand(Command):
     def _resolve_default_branch_target(
         self,
         config: RepositoryConfig,
-        listed: list[ListedWorktree],
+        listed: list[ManagedWorktree],
         raw_worktrees: list[dict],
         project_dir: Path,
     ) -> tuple[Path, str | None]:
@@ -144,7 +109,7 @@ class SwitchCommand(Command):
         return project_dir, None
 
     def _resolve_named_target(
-        self, target: str, listed: list[ListedWorktree]
+        self, target: str, listed: list[ManagedWorktree]
     ) -> tuple[Path, str | None]:
         """Resolve a worktree name or checked-out branch name."""
         lookup = target.rstrip("/") or target
@@ -161,15 +126,11 @@ class SwitchCommand(Command):
         self,
         target_path: Path,
         target_name: str | None,
-        current: ListedWorktree | None,
-        config: RepositoryConfig,
+        current: ManagedWorktree | None,
     ) -> None:
         """Record the worktree being left and deliver the directory change directive."""
-        if current is not None and current.name != target_name:
-            config.update(last_worktree=current.name)
-            self._context.set_config(config)
-
-        if self._context.request_cd(target_path):
+        prev_wt = current.name if current is not None else None
+        if self._navigate_to_worktree(target_name, target_path, prev_wt):
             self._logger.info(ui.success(f"Switched to {ui.bold(str(target_path))}"))
             return
 

@@ -1,5 +1,8 @@
 from dataclasses import FrozenInstanceError
+from pathlib import Path
+from types import SimpleNamespace
 from unittest import TestCase
+from unittest.mock import Mock
 
 from treefort.command import Arg, BaseCommand, Command, Completion, command
 
@@ -16,6 +19,45 @@ class BaseCommandTestCase(TestCase):
 
     def test_init__accepts_an_explicit_none_runtime(self):
         self.assertIsInstance(BaseCommand(None), BaseCommand)
+
+
+class CommandTestCase(TestCase):
+    def setUp(self):
+        self.config = SimpleNamespace(update=Mock())
+        self.context = SimpleNamespace(
+            get_config=Mock(return_value=self.config),
+            set_config=Mock(),
+            request_cd=Mock(return_value=True),
+        )
+        self.command = Command(SimpleNamespace(context=self.context))
+
+    def test_navigate_to_worktree__records_the_worktree_being_left(self):
+        accepted = self.command._navigate_to_worktree("feat-2", Path("/repo/feat-2"), "feat-1")
+
+        self.assertTrue(accepted)
+        self.config.update.assert_called_once_with(last_worktree="feat-1")
+        self.context.set_config.assert_called_once_with(self.config)
+        self.context.request_cd.assert_called_once_with(Path("/repo/feat-2"))
+
+    def test_navigate_to_worktree__records_the_worktree_being_left_for_an_unnamed_target(self):
+        accepted = self.command._navigate_to_worktree(None, Path("/repo"), "feat-1")
+
+        self.assertTrue(accepted)
+        self.config.update.assert_called_once_with(last_worktree="feat-1")
+        self.context.set_config.assert_called_once_with(self.config)
+        self.context.request_cd.assert_called_once_with(Path("/repo"))
+
+    def test_navigate_to_worktree__skips_recording_when_reentering_the_same_worktree(self):
+        self.command._navigate_to_worktree("feat-1", Path("/repo/feat-1"), "feat-1")
+
+        self.config.update.assert_not_called()
+        self.context.set_config.assert_not_called()
+
+    def test_navigate_to_worktree__skips_recording_when_invoked_outside_a_worktree(self):
+        self.command._navigate_to_worktree("feat-1", Path("/repo/feat-1"), None)
+
+        self.config.update.assert_not_called()
+        self.context.set_config.assert_not_called()
 
 
 class CommandDecoratorTestCase(TestCase):
