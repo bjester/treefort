@@ -1,6 +1,7 @@
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from enum import Enum
+from pathlib import Path
 from typing import TypeVar
 
 from treefort.context import Context
@@ -80,3 +81,19 @@ class Command(BaseCommand):
         Verbose mode already streams every execution trace, so a spinner would only duplicate it.
         """
         return not getattr(self._runtime, "verbose", False)
+
+    def _navigate_to_worktree(
+        self, target_name: str | None, target_path: Path, prev_wt: str | None
+    ) -> bool:
+        """Record the worktree being left and ask the parent shell to enter the target.
+
+        :param target_name: The managed worktree name being entered, or ``None`` for other targets
+        :param target_path: The directory the shell should enter
+        :param prev_wt: The managed worktree the command was invoked from, if any
+        :return: Whether the shell wrapper accepted the directory change directive
+        """
+        if prev_wt and prev_wt != target_name:
+            config = self._context.get_config()
+            config.update(last_worktree=prev_wt)
+            self._context.set_config(config)
+        return self._context.request_cd(target_path)

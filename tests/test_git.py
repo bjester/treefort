@@ -5,7 +5,17 @@ from types import SimpleNamespace
 from unittest import TestCase, mock
 
 from treefort.errors import CommandError, WorktreeNameError
-from treefort.git import GitCLI, GitRemote, GitTreeEntry, GitUri
+from treefort.git import (
+    LOCAL_BRANCH_REF_PREFIX,
+    BranchParent,
+    FastForwardStatus,
+    GitCLI,
+    GitRemote,
+    GitTreeEntry,
+    GitUri,
+    ManagedWorktree,
+    managed_worktrees,
+)
 from treefort.logger import setup_logger
 
 
@@ -324,10 +334,298 @@ class GitCLITestCase(TestCase):
 
     def test_fetch(self):
         self.cli.fetch()
-        self.mock_stream_exec.assert_called_with(["fetch", "origin"], cwd=None)
+        self.mock_stream_exec.assert_called_with(["fetch", "--", "origin"], cwd=None)
 
         self.cli.fetch(remote="upstream", refspec="master")
-        self.mock_stream_exec.assert_called_with(["fetch", "upstream", "master"], cwd=None)
+        self.mock_stream_exec.assert_called_with(["fetch", "--", "upstream", "master"], cwd=None)
+
+    def test_fetch__rejects_leading_dash_remote(self):
+        with self.assertRaisesRegex(CommandError, "Invalid remote"):
+            self.cli.fetch(remote="--negotiate-only")
+
+        self.mock_stream_exec.assert_not_called()
+
+    def test_fetch__rejects_leading_dash_refspec(self):
+        with self.assertRaisesRegex(CommandError, "Invalid refspec"):
+            self.cli.fetch(remote="origin", refspec="--negotiate-only")
+
+        self.mock_stream_exec.assert_not_called()
+
+    def test_ref_exists__verifies_ref(self):
+        run_patcher = mock.patch("treefort.git.SubprocessOperator.run")
+        mock_run = run_patcher.start()
+        self.addCleanup(run_patcher.stop)
+        mock_run.return_value.__enter__.return_value = mock.MagicMock(stdout="")
+
+        self.assertTrue(self.cli.ref_exists("refs/heads/main"))
+
+        mock_run.assert_called_once_with(
+            ["show-ref", "--verify", "--quiet", "--", "refs/heads/main"]
+        )
+
+    def test_ref_exists__returns_false_on_missing_ref(self):
+        run_patcher = mock.patch("treefort.git.SubprocessOperator.run")
+        mock_run = run_patcher.start()
+        self.addCleanup(run_patcher.stop)
+        mock_run.return_value.__enter__.side_effect = subprocess.CalledProcessError(
+            returncode=1,
+            cmd=["git", "show-ref", "--verify", "--quiet", "--", "refs/heads/missing"],
+        )
+
+        self.assertFalse(self.cli.ref_exists("refs/heads/missing"))
+
+    def test_ref_exists__translates_other_nonzero_exits(self):
+        run_patcher = mock.patch("treefort.git.SubprocessOperator.run")
+        mock_run = run_patcher.start()
+        self.addCleanup(run_patcher.stop)
+        mock_run.return_value.__enter__.side_effect = subprocess.CalledProcessError(
+            returncode=128,
+            cmd=["git", "show-ref", "--verify", "--quiet", "--", "refs/heads/main"],
+        )
+
+        with self.assertRaisesRegex(CommandError, "exit status 128"):
+            self.cli.ref_exists("refs/heads/main")
+
+    def test_ref_exists__rejects_leading_dash_ref(self):
+        with self.assertRaisesRegex(CommandError, "Invalid ref"):
+            self.cli.ref_exists("--output=/tmp/pwned")
+
+    def test_is_ancestor__compares_refs(self):
+        run_patcher = mock.patch("treefort.git.SubprocessOperator.run")
+        mock_run = run_patcher.start()
+        self.addCleanup(run_patcher.stop)
+        mock_run.return_value.__enter__.return_value = mock.MagicMock(stdout="")
+
+        self.assertTrue(self.cli.is_ancestor("refs/heads/main", "refs/heads/feature"))
+
+        mock_run.assert_called_once_with(
+            ["merge-base", "--is-ancestor", "--", "refs/heads/main", "refs/heads/feature"]
+        )
+
+    def test_is_ancestor__returns_false_when_not_ancestor(self):
+        run_patcher = mock.patch("treefort.git.SubprocessOperator.run")
+        mock_run = run_patcher.start()
+        self.addCleanup(run_patcher.stop)
+        mock_run.return_value.__enter__.side_effect = subprocess.CalledProcessError(
+            returncode=1,
+            cmd=["git", "merge-base", "--is-ancestor", "--", "refs/heads/a", "refs/heads/b"],
+        )
+
+        self.assertFalse(self.cli.is_ancestor("refs/heads/a", "refs/heads/b"))
+
+    def test_is_ancestor__translates_other_nonzero_exits(self):
+        run_patcher = mock.patch("treefort.git.SubprocessOperator.run")
+        mock_run = run_patcher.start()
+        self.addCleanup(run_patcher.stop)
+        mock_run.return_value.__enter__.side_effect = subprocess.CalledProcessError(
+            returncode=128,
+            cmd=["git", "merge-base", "--is-ancestor", "--", "missing", "refs/heads/b"],
+        )
+
+        with self.assertRaisesRegex(CommandError, "exit status 128"):
+            self.cli.is_ancestor("missing", "refs/heads/b")
+
+    def test_is_ancestor__rejects_leading_dash_refs(self):
+        with self.assertRaisesRegex(CommandError, "Invalid ref"):
+            self.cli.is_ancestor("--output=/tmp/pwned", "refs/heads/b")
+
+        with self.assertRaisesRegex(CommandError, "Invalid ref"):
+            self.cli.is_ancestor("refs/heads/a", "--output=/tmp/pwned")
+
+    def test_merge_base__returns_stripped_sha(self):
+        run_patcher = mock.patch("treefort.git.SubprocessOperator.run")
+        mock_run = run_patcher.start()
+        self.addCleanup(run_patcher.stop)
+        mock_run.return_value.__enter__.return_value = mock.MagicMock(stdout="abc123\n")
+
+        self.assertEqual(self.cli.merge_base("origin/main", "feature"), "abc123")
+
+        mock_run.assert_called_once_with(["merge-base", "--", "origin/main", "feature"])
+
+    def test_merge_base__supports_fork_point(self):
+        run_patcher = mock.patch("treefort.git.SubprocessOperator.run")
+        mock_run = run_patcher.start()
+        self.addCleanup(run_patcher.stop)
+        mock_run.return_value.__enter__.return_value = mock.MagicMock(stdout="abc123\n")
+
+        self.assertEqual(self.cli.merge_base("origin/main", "feature", fork_point=True), "abc123")
+
+        mock_run.assert_called_once_with(
+            ["merge-base", "--fork-point", "--", "origin/main", "feature"]
+        )
+
+    def test_merge_base__translates_called_process_error_with_last_output(self):
+        run_patcher = mock.patch("treefort.git.SubprocessOperator.run")
+        mock_run = run_patcher.start()
+        self.addCleanup(run_patcher.stop)
+
+        self.cli.last_output = ["fatal: Not a valid commit name missing"]
+        mock_run.return_value.__enter__.side_effect = subprocess.CalledProcessError(
+            returncode=128,
+            cmd=["git", "merge-base", "--", "missing", "feature"],
+        )
+
+        with self.assertRaises(CommandError) as ctx:
+            self.cli.merge_base("missing", "feature")
+
+        self.assertIn(
+            "Command failed, with exit status 128: git merge-base -- missing feature",
+            str(ctx.exception),
+        )
+        self.assertIn("fatal: Not a valid commit name missing", str(ctx.exception))
+
+    def test_merge_base__rejects_leading_dash_refs(self):
+        with self.assertRaisesRegex(CommandError, "Invalid ref"):
+            self.cli.merge_base("--output=/tmp/pwned", "feature")
+
+        with self.assertRaisesRegex(CommandError, "Invalid ref"):
+            self.cli.merge_base("origin/main", "--output=/tmp/pwned")
+
+    def test_current_branch_or_head__returns_branch_name(self):
+        run_patcher = mock.patch("treefort.git.SubprocessOperator.run")
+        mock_run = run_patcher.start()
+        self.addCleanup(run_patcher.stop)
+        mock_run.return_value.__enter__.return_value = mock.MagicMock(stdout="feature\n")
+
+        self.assertEqual(self.cli.current_branch_or_head(), "feature")
+
+        mock_run.assert_called_once_with(["rev-parse", "--abbrev-ref", "HEAD"], cwd=None)
+
+    def test_current_branch_or_head__passes_cwd(self):
+        run_patcher = mock.patch("treefort.git.SubprocessOperator.run")
+        mock_run = run_patcher.start()
+        self.addCleanup(run_patcher.stop)
+        mock_run.return_value.__enter__.return_value = mock.MagicMock(stdout="feature\n")
+
+        self.cli.current_branch_or_head(Path("/repo/feature"))
+
+        mock_run.assert_called_once_with(
+            ["rev-parse", "--abbrev-ref", "HEAD"], cwd=Path("/repo/feature")
+        )
+
+    def test_current_branch_or_head__falls_back_to_sha_when_detached(self):
+        run_patcher = mock.patch("treefort.git.SubprocessOperator.run")
+        mock_run = run_patcher.start()
+        self.addCleanup(run_patcher.stop)
+        mock_run.return_value.__enter__.side_effect = [
+            mock.MagicMock(stdout="HEAD\n"),
+            mock.MagicMock(stdout="abc123\n"),
+        ]
+
+        self.assertEqual(self.cli.current_branch_or_head(), "abc123")
+
+        mock_run.assert_any_call(["rev-parse", "--abbrev-ref", "HEAD"], cwd=None)
+        mock_run.assert_any_call(["rev-parse", "HEAD"], cwd=None)
+
+    def test_get_branch_parent__returns_configured_values(self):
+        run_patcher = mock.patch("treefort.git.SubprocessOperator.run")
+        mock_run = run_patcher.start()
+        self.addCleanup(run_patcher.stop)
+        mock_run.return_value.__enter__.side_effect = [
+            mock.MagicMock(stdout="main\n"),
+            mock.MagicMock(stdout="abc123\n"),
+        ]
+
+        parent = self.cli.get_branch_parent("feature")
+
+        self.assertEqual(BranchParent("main", "abc123"), parent)
+        self.assertEqual("main", parent.branch)
+        self.assertEqual("abc123", parent.sha)
+
+        mock_run.assert_any_call(["config", "--get", "--", "branch.feature.treefort-parent"])
+        mock_run.assert_any_call(["config", "--get", "--", "branch.feature.treefort-parent-sha"])
+
+    def test_get_branch_parent__returns_none_when_unset_or_empty(self):
+        run_patcher = mock.patch("treefort.git.SubprocessOperator.run")
+        mock_run = run_patcher.start()
+        self.addCleanup(run_patcher.stop)
+        mock_run.return_value.__enter__.side_effect = [
+            subprocess.CalledProcessError(
+                returncode=1,
+                cmd=["git", "config", "--get", "--", "branch.feature.treefort-parent"],
+            ),
+            mock.MagicMock(stdout="\n"),
+        ]
+
+        self.assertEqual(self.cli.get_branch_parent("feature"), (None, None))
+
+    def test_get_branch_parent__translates_other_nonzero_exits(self):
+        run_patcher = mock.patch("treefort.git.SubprocessOperator.run")
+        mock_run = run_patcher.start()
+        self.addCleanup(run_patcher.stop)
+        mock_run.return_value.__enter__.side_effect = subprocess.CalledProcessError(
+            returncode=2,
+            cmd=["git", "config", "--get", "--", "branch.feature.treefort-parent"],
+        )
+
+        with self.assertRaisesRegex(CommandError, "exit status 2"):
+            self.cli.get_branch_parent("feature")
+
+    def test_get_branch_parent__rejects_leading_dash_branch(self):
+        with self.assertRaisesRegex(CommandError, "Invalid branch"):
+            self.cli.get_branch_parent("--get")
+
+    def test_set_branch_parent__persists_both_keys(self):
+        self.cli.set_branch_parent("feature", "main", "abc123")
+
+        self.mock_stream_exec.assert_any_call(
+            ["config", "--", "branch.feature.treefort-parent", "main"], cwd=None
+        )
+        self.mock_stream_exec.assert_any_call(
+            ["config", "--", "branch.feature.treefort-parent-sha", "abc123"], cwd=None
+        )
+
+    def test_set_branch_parent__rejects_leading_dash_inputs(self):
+        with self.assertRaisesRegex(CommandError, "Invalid branch"):
+            self.cli.set_branch_parent("--get", "main", "abc123")
+
+        with self.assertRaisesRegex(CommandError, "Invalid branch"):
+            self.cli.set_branch_parent("feature", "--get", "abc123")
+
+        with self.assertRaisesRegex(CommandError, "Invalid SHA"):
+            self.cli.set_branch_parent("feature", "main", "--get")
+
+        self.mock_stream_exec.assert_not_called()
+
+    def test_fast_forward_branch__returns_up_to_date_when_heads_equal(self):
+        self.cli.get_branch_head = mock.MagicMock(return_value="abc123")
+        self.cli.is_ancestor = mock.MagicMock(return_value=True)
+
+        status = self.cli.fast_forward_branch("feature", "origin/feature")
+
+        self.assertIs(FastForwardStatus.UP_TO_DATE, status)
+        self.cli.is_ancestor.assert_not_called()
+        self.mock_stream_exec.assert_not_called()
+
+    def test_fast_forward_branch__returns_diverged_when_not_fast_forward(self):
+        self.cli.get_branch_head = mock.MagicMock(side_effect=["abc123", "def456"])
+        self.cli.is_ancestor = mock.MagicMock(return_value=False)
+
+        status = self.cli.fast_forward_branch("feature", "origin/feature")
+
+        self.assertIs(FastForwardStatus.DIVERGED, status)
+        self.cli.is_ancestor.assert_called_once_with("abc123", "def456")
+        self.mock_stream_exec.assert_not_called()
+
+    def test_fast_forward_branch__updates_ref_with_compare_and_swap(self):
+        self.cli.get_branch_head = mock.MagicMock(side_effect=["abc123", "def456"])
+        self.cli.is_ancestor = mock.MagicMock(return_value=True)
+
+        status = self.cli.fast_forward_branch("feature", "origin/feature")
+
+        self.assertIs(FastForwardStatus.UPDATED, status)
+        self.cli.get_branch_head.assert_any_call(f"{LOCAL_BRANCH_REF_PREFIX}feature")
+        self.cli.get_branch_head.assert_any_call("origin/feature")
+        self.mock_stream_exec.assert_called_once_with(
+            ["update-ref", f"{LOCAL_BRANCH_REF_PREFIX}feature", "def456", "abc123"], cwd=None
+        )
+
+    def test_fast_forward_branch__rejects_leading_dash_inputs(self):
+        with self.assertRaisesRegex(CommandError, "Invalid branch"):
+            self.cli.fast_forward_branch("--get", "origin/feature")
+
+        with self.assertRaisesRegex(CommandError, "Invalid ref"):
+            self.cli.fast_forward_branch("feature", "--get")
 
     def test_remote(self):
         self.mock_iter_output.return_value = [
@@ -369,11 +667,28 @@ class GitCLITestCase(TestCase):
             cwd=None,
         )
 
+    def test_open_worktree__tracks_remote_when_requested(self):
+        self.cli.open_worktree("feature", track_remote="origin")
+        self.mock_stream_exec.assert_called_once_with(
+            ["worktree", "add", "--track", "-b", "feature", "--", "feature", "origin/feature"],
+            cwd=None,
+        )
+
+    def test_open_worktree__rejects_leading_dash_track_remote(self):
+        with self.assertRaisesRegex(CommandError, "Invalid remote"):
+            self.cli.open_worktree("feature", track_remote="--porcelain")
+
+        self.mock_stream_exec.assert_not_called()
+
     def test_open_worktree_validation(self):
         with self.assertRaises(WorktreeNameError):
             self.cli.open_worktree("../outside")
         with self.assertRaises(WorktreeNameError):
             self.cli.open_worktree("/absolute")
+        with self.assertRaises(WorktreeNameError):
+            self.cli.open_worktree("-injected")
+        with self.assertRaises(WorktreeNameError):
+            self.cli.open_worktree("-injected", track_remote="origin")
 
     def test_remove_worktree(self):
         self.cli.remove_worktree("old-tree")
@@ -443,8 +758,18 @@ class GitCLITestCase(TestCase):
         mock_run.return_value.__enter__.return_value = mock_process
 
         result = self.cli.get_branch_head("feature-branch")
-        mock_run.assert_called_once_with(["rev-parse", "feature-branch"])
+        mock_run.assert_called_once_with(["rev-parse", "feature-branch"], cwd=None)
         self.assertEqual(result, "abc123def456")
+
+    def test_get_branch_head__rejects_leading_dash_branch(self):
+        run_patcher = mock.patch("treefort.git.SubprocessOperator.run")
+        mock_run = run_patcher.start()
+        self.addCleanup(run_patcher.stop)
+
+        with self.assertRaisesRegex(CommandError, "Invalid ref"):
+            self.cli.get_branch_head("--help")
+
+        mock_run.assert_not_called()
 
     def test_get_branch_head__translates_called_process_error_with_last_output(self):
         run_patcher = mock.patch("treefort.git.SubprocessOperator.run")
@@ -464,6 +789,104 @@ class GitCLITestCase(TestCase):
             "Command failed, with exit status 128: git rev-parse missing", str(ctx.exception)
         )
         self.assertIn("fatal: ambiguous argument 'missing': unknown revision", str(ctx.exception))
+
+
+class ManagedWorktreesTestCase(TestCase):
+    def setUp(self):
+        self.tmp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp_dir.cleanup)
+        self.project_dir = Path(self.tmp_dir.name) / "project"
+        self.project_dir.mkdir()
+        self.project_dir = self.project_dir.resolve()
+        (self.project_dir / "subpath").mkdir()
+        (self.project_dir / "existing").mkdir()
+        (self.project_dir / "deleted").mkdir()
+        (self.project_dir / ".bare").mkdir()
+
+    def test_managed_worktrees__keeps_only_managed_directories(self):
+        raw = [
+            {
+                "path": str(self.project_dir / "existing"),
+                "branch": f"{LOCAL_BRANCH_REF_PREFIX}existing",
+                "is_bare": False,
+            },
+            {
+                "path": str(self.project_dir / "subpath" / "feature"),
+                "branch": f"{LOCAL_BRANCH_REF_PREFIX}feature",
+                "is_bare": False,
+            },
+        ]
+        (self.project_dir / "subpath" / "feature").mkdir()
+
+        listed = managed_worktrees(raw, self.project_dir)
+
+        self.assertEqual(
+            [
+                ManagedWorktree(
+                    name="existing",
+                    path=self.project_dir / "existing",
+                    branch=f"{LOCAL_BRANCH_REF_PREFIX}existing",
+                ),
+                ManagedWorktree(
+                    name="subpath/feature",
+                    path=self.project_dir / "subpath" / "feature",
+                    branch=f"{LOCAL_BRANCH_REF_PREFIX}feature",
+                ),
+            ],
+            listed,
+        )
+
+    def test_managed_worktrees__drops_bare_missing_and_foreign_entries(self):
+        foreign_dir = Path(self.tmp_dir.name) / "foreign"
+        foreign_dir.mkdir()
+        raw = [
+            {"path": str(self.project_dir / ".bare"), "branch": None, "is_bare": True},
+            {"path": str(self.project_dir / ".bare"), "branch": None, "is_bare": False},
+            {
+                "path": str(self.project_dir),
+                "branch": f"{LOCAL_BRANCH_REF_PREFIX}main",
+                "is_bare": False,
+            },
+            {"path": "", "branch": None, "is_bare": False},
+            {"path": None, "branch": None, "is_bare": False},
+            {
+                "path": str(self.project_dir / "deleted"),
+                "branch": f"{LOCAL_BRANCH_REF_PREFIX}deleted",
+                "is_bare": False,
+            },
+            {
+                "path": str(foreign_dir),
+                "branch": f"{LOCAL_BRANCH_REF_PREFIX}foreign",
+                "is_bare": False,
+            },
+        ]
+        (self.project_dir / "deleted").rmdir()
+
+        self.assertEqual([], managed_worktrees(raw, self.project_dir))
+
+    def test_managed_worktrees__resolves_a_symlinked_project_directory(self):
+        link_dir = Path(self.tmp_dir.name) / "link"
+        link_dir.symlink_to(self.project_dir, target_is_directory=True)
+        raw = [
+            {
+                "path": str(self.project_dir / "existing"),
+                "branch": f"{LOCAL_BRANCH_REF_PREFIX}existing",
+                "is_bare": False,
+            },
+        ]
+
+        listed = managed_worktrees(raw, link_dir)
+
+        self.assertEqual(
+            [
+                ManagedWorktree(
+                    name="existing",
+                    path=self.project_dir / "existing",
+                    branch=f"{LOCAL_BRANCH_REF_PREFIX}existing",
+                )
+            ],
+            listed,
+        )
 
 
 class GitCLIDeleteBranchIfHeadTestCase(TestCase):
