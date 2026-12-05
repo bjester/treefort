@@ -284,24 +284,50 @@ Initializes a repository for use with worktrees. Similar to `git clone` — spec
 <details>
 <summary><strong><a id="commands-create">create</a></strong> — Create a new worktree</summary>
 
-**Spec:** `create <worktree_name> [base_ref] [--yes] [--no-hooks]`
+**Spec:** `create <worktree_name> [base_ref] [--yes] [--no-hooks] [--no-cd]`
 
-Creates a new worktree. Defaults to the default branch of the GitHub repository. Optionally specify a base reference.
+Creates a new worktree. The new branch is based off the default branch of the GitHub
+repository unless you pass a base reference:
+
+- Omitted or `^`: The default branch
+- `@`: The current worktree's `HEAD`, when run inside a worktree
+- `<pr_number>` or a GitHub PR URL: The PR head commit
+- A local branch name, with or without slashes
+- `<remote>/<branch>`: A branch on a specific remote
+
+treefort records the base branch and its commit in the project's Git config, under
+`branch.<name>.treefort-parent` and `branch.<name>.treefort-parent-sha`.
+
+With shell integration installed, your shell changes into the new worktree. The worktree you
+left becomes the target of `switch -`.
 
 - `--yes`: Automatically execute new or modified hooks without prompting
 - `--no-hooks`: Skip every hook without prompting or running anything
+- `--no-cd`: Skip recording the previous worktree and requesting a directory change
 
 </details>
 
 <details>
 <summary><strong><a id="commands-checkout">checkout</a></strong> — Checkout a PR or branch as a worktree</summary>
 
-**Spec:** `checkout [--remote=<name>] [--yes] [--no-hooks] <branch_name|pr_number|pr_url>`
+**Spec:** `checkout [--remote=<name>] [--yes] [--no-hooks] [--no-cd] <branch_name|pr_number|pr_url>`
 
 Quickly create a worktree for a PR or existing branch. Works with fork PRs regardless of remote configuration.
 
+Branches are synced safely:
+
+- A local branch behind its remote is fast-forwarded locally, with no extra network calls
+- A local branch that diverged keeps its unpushed commits
+- A remote-only branch is checked out with tracking
+- A local-only branch opens without fetch warnings
+
+When the branch is already checked out in another worktree, `checkout` switches to that
+worktree instead of creating a new one. With shell integration installed, your shell changes
+into the worktree. The worktree you left becomes the target of `switch -`.
+
 - `--yes`: Automatically execute new or modified hooks without prompting
 - `--no-hooks`: Skip every hook without prompting or running anything
+- `--no-cd`: Skip recording the previous worktree and requesting a directory change
 
 </details>
 
